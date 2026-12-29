@@ -541,15 +541,17 @@ def _probe_video_frames(client, cid: str, sid: str, date: str = "",
             shutil.rmtree(tmpdir, ignore_errors=True)
 
 
-def _run_exam_extract(client, db, reporter) -> None:
+def _run_exam_extract(client, db, reporter, transcriber=None) -> None:
     """Read-only exam-info extractor for DIAG_SOURCE_IDS entries prefixed
-    with ``e:`` (e.g. ``e:c:37832,e:c:40776`` or ``e:748406``).
+    with ``e:`` (e.g. ``e:c:37832,e:c:40776``, ``e:748406``, or
+    ``e:asr:<course_id>:<sub_id>:<date>`` to stream-ASR a lecture with no
+    official transcript).
 
     Queries the live course lecture list (so brand-new lectures inside the
     freshness gap are still visible), reads DB transcript/summary/pages or
-    falls back to the live official-transcript API (zero video download,
-    zero DB writes), and prints short merged context snippets matching
-    exam/review keywords plus the tail of the latest lecture transcript.
+    falls back to the live official-transcript API (or streaming ASR for
+    ``e:asr:``), and prints short merged context snippets matching
+    exam/review keywords plus the head/tail of the latest lecture transcript.
     """
     import re as _re
     kw = _re.compile(
@@ -559,14 +561,14 @@ def _run_exam_extract(client, db, reporter) -> None:
         r"|占分|平时分|平时成绩|分值|满分|总分|比例|权重|百分|成绩|及格|挂科|调分|给分|扣分|步骤分"
         r"|考场|地点|教室|时长|两小时|120分钟|90分钟|准考|学生证|一卡通|考试时间"
         r"|复习|答疑|办公时间|往年|样卷|真题|押题|题量|难度|难不难|容易"
-        r"|最后一节|最后一次|结课|下周"
+        r"|最后一节|最后一次|结课|下周|明天|星期|周三|12\.30|12月30"
     )
 
     def _fmt_ms(ms: int) -> str:
         s = max(0, int(ms or 0) // 1000)
         return f"{s // 60:02d}:{s % 60:02d}"
 
-    def _emit_hits(tag: str, text: str, pad: int = 90, max_hits: int = 45) -> int:
+    def _emit_hits(tag: str, text: str, pad: int = 100, max_hits: int = 50) -> int:
         if not text:
             return 0
         spans = []
@@ -584,11 +586,99 @@ def _run_exam_extract(client, db, reporter) -> None:
             print(f"  [{tag}] ... ({len(spans) - max_hits} more spans truncated)", flush=True)
         return len(spans)
 
+    def _probe_ppt_exam(cid: str, sid: str, max_ocr: int = 12) -> None:
+        try:
+            from src.ai.ocr import ocr_image_text
+            items = client.get_ppt_list(cid, sid) or []
+            print(f"  [ppt ] live feed count={len(items)}", flush=True)
+            if not items:
+                return
+            idxs = sorted({
+                min(len(items) - 1, round(k * (len(items) - 1) / max(1, min(max_ocr, len(items)) - 1)))
+                for k in range(min(max_ocr, len(items)))
+            })
+            chunks = []
+            for idx in idxs:
+                it = items[idx]
+                img_url = it.get("pptimgurl") or ""
+                if not img_url:
+                    continue
+                try:
+                    raw_img = fetch_ppt_image(client, it, max_attempts=2, timeout=30)
+                    txt = (ocr_image_text(raw_img) or "").strip().replace("\n", " ") if raw_img else "<none>"
+                except Exception as e:
+                    txt = f"<err:{type(e).__name__}>"
+                print(f"  [ppt ] #{idx}@{it.get('created_sec')}s len={len(txt)} :: {txt[:140]}", flush=True)
+                chunks.append(f"[#{idx}@{it.get('created_sec')}s] {txt}")
+            _emit_hits("ppthit", " ".join(chunks), pad=90, max_hits=20)
+        except Exception as e:
+            print(f"  [ppt ] probe err: {type(e).__name__}: {e}", flush=True)
+
     for raw in config.DIAG_SOURCE_IDS:
         raw = str(raw).strip()
         if not raw.startswith("e:"):
             continue
         entry = raw[2:].strip()
+        if entry.startswith("asr:"):
+            parts = entry[4:].split(":")
+            cid = parts[0].strip()
+            sid = parts[1].strip() if len(parts) > 1 else ""
+            date = parts[2].strip() if len(parts) > 2 else ""
+            print(f"\n=== EXAM ASR cid={cid} sid={sid} date={date} ===", flush=True)
+            _probe_ppt_exam(cid, sid)
+            tr_text = ""
+            try:
+                segs = client.get_transcript_segments(sid)
+            except Exception as e:
+                segs = None
+                print(f"  [api ] official transcript err: {type(e).__name__}: {e}", flush=True)
+            if segs:
+                timed_parts = [f"[{_fmt_ms(sg.get('start_ms', 0))}] {(sg.get('text') or '').strip()}" for sg in segs if (sg.get("text") or "").strip()]
+                tr_text = " ".join(timed_parts)
+                print(f"  [api ] official transcript FOUND: {len(segs)} seg / {len(tr_text)} chars", flush=True)
+            else:
+                print("  [api ] official transcript empty — probing video candidates for streaming ASR", flush=True)
+                urls = client.get_video_url_candidates(cid, sid, date=date or None) or []
+                print(f"  [vid ] {len(urls)} candidate(s)", flush=True)
+                from src.ai.transcriber import probe_stereo_antiphase
+                chosen = None
+                for i, u in enumerate(urls[:3]):
+                    vpn_url, headers = client.get_stream_params(u)
+                    ap = probe_stereo_antiphase(vpn_url, headers, position=600, window_s=60)
+                    if ap.get("error"):
+                        print(f"  [anti ] #{i} @600s err={ap['error']}", flush=True)
+                        ap = probe_stereo_antiphase(vpn_url, headers, position=0, window_s=60)
+                    if ap.get("error"):
+                        print(f"  [anti ] #{i} @0s err={ap['error']}", flush=True)
+                    else:
+                        print(f"  [anti ] #{i} verdict={ap['verdict']} mix_sf={ap['mix']['speech_frac']:.0%} diff_sf={ap['diff']['speech_frac']:.0%} pr51={ap['antiphase']}", flush=True)
+                        if chosen is None and (ap["mix"]["speech_frac"] >= 0.03 or ap["diff"]["speech_frac"] >= 0.03):
+                            chosen = (i, vpn_url, headers)
+                if chosen is None and urls:
+                    vpn_url, headers = client.get_stream_params(urls[0])
+                    chosen = (0, vpn_url, headers)
+                if chosen and transcriber is not None:
+                    i, vpn_url, headers = chosen
+                    print(f"  [asr ] streaming ASR from candidate #{i} ...", flush=True)
+                    try:
+                        raw_tr, raw_segs = transcriber.transcribe_url(vpn_url, timeout=1800, http_headers=headers)
+                        timed_parts = [f"[{_fmt_ms(sg.get('start_ms', 0))}] {(sg.get('text') or '').strip()}" for sg in (raw_segs or []) if (sg.get("text") or "").strip()]
+                        tr_text = " ".join(timed_parts) if timed_parts else (raw_tr or "").strip()
+                        print(f"  [asr ] DONE: {len(raw_segs or [])} seg / {len(raw_tr or '')} raw chars", flush=True)
+                    except Exception as e:
+                        print(f"  [asr ] FAILED: {type(e).__name__}: {e}", flush=True)
+                elif urls:
+                    print("  [asr ] transcriber unavailable", flush=True)
+            if tr_text:
+                print(f"  [head] {tr_text[:1000]}", flush=True)
+                h_tr = _emit_hits("tr", tr_text, pad=110, max_hits=60)
+                print(f"  [hits] tr={h_tr}", flush=True)
+                print(f"  [tail] {tr_text[-1800:]}", flush=True)
+            else:
+                print("  [asr ] NO transcript recovered — sampling video frames", flush=True)
+                _probe_video_frames(client, cid, sid, date=date, interval=600, max_ocr=10)
+            continue
+
         targets = []
         if entry.startswith("c:"):
             cid = entry[2:].strip()
@@ -1321,7 +1411,7 @@ def run():
         # both stacks + official-transcript availability, then stop — no
         # lecture processing this run (DB untouched → commit skipped).
         if any(str(e).strip().startswith("e:") for e in config.DIAG_SOURCE_IDS):
-            _run_exam_extract(client, db, reporter)
+            _run_exam_extract(client, db, reporter, transcriber=transcriber)
             return
         _run_source_diag(client, db, reporter)
         return
