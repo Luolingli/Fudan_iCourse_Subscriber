@@ -513,7 +513,7 @@ def _probe_video_frames(client, cid: str, sid: str, date: str = "",
             counts[kind] += 1
             print(f"  [vid  ] {os.path.basename(path):12s} {kind:6s} "
                   f"chars={len(text):4d} :: "
-                  f"{' '.join(text.split())[:80]}", flush=True)
+                  f"{' '.join(text.split())[:900]}", flush=True)
         total = sum(counts.values())
         print(f"  [vid  ] classified {total}: board={counts['board']} "
               f"screen={counts['screen']} empty={counts['empty']}",
@@ -619,6 +619,54 @@ def _run_exam_extract(client, db, reporter, transcriber=None) -> None:
         if not raw.startswith("e:"):
             continue
         entry = raw[2:].strip()
+        if entry.startswith("tail:"):
+            import subprocess, tempfile, shutil, os
+            from src.ai.ocr import ocr_image_text
+            parts = entry[5:].split(":")
+            cid = parts[0].strip()
+            sid = parts[1].strip() if len(parts) > 1 else ""
+            date = parts[2].strip() if len(parts) > 2 else ""
+            start_s = int(parts[3]) if len(parts) > 3 and parts[3].strip().isdigit() else 7800
+            print(f"\n=== EXAM TAIL cid={cid} sid={sid} date={date} start={start_s}s ===", flush=True)
+            row = db.get_lecture(sid) or {}
+            if row.get("summary"):
+                print(f"  [db  ] summary({len(row['summary'])}c) head: {row['summary'][:600]}", flush=True)
+                _emit_hits("dbsm", row["summary"], pad=160, max_hits=30)
+            pages = db.get_done_ppt_pages(sid) or []
+            if pages:
+                print(f"  [db  ] pages={len(pages)}", flush=True)
+                for pg in pages[-8:]:
+                    txt = " ".join((pg.get("text") or "").split())
+                    if txt:
+                        print(f"  [dbpg] p{pg.get('page_num')}@{pg.get('created_sec')}s len={len(txt)} :: {txt[:900]}", flush=True)
+            urls = client.get_video_url_candidates(cid, sid, date=date or None) or []
+            if urls:
+                vpn_url, headers = client.get_stream_params(urls[0])
+                td = tempfile.mkdtemp(prefix="examtail_")
+                try:
+                    cmd = ["ffmpeg", "-y", "-v", "error"]
+                    if headers:
+                        cmd += ["-headers", headers]
+                    cmd += [
+                        "-reconnect", "1", "-reconnect_streamed", "1",
+                        "-reconnect_delay_max", "5",
+                        "-ss", str(start_s), "-i", vpn_url,
+                        "-an", "-vf", "fps=1/240", "-q:v", "2",
+                        os.path.join(td, "t_%03d.jpg"),
+                    ]
+                    proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=600)
+                    print(f"  [tail] ffmpeg rc={proc.returncode} err={proc.stderr.decode(errors='replace')[-200:]}", flush=True)
+                    imgs = sorted(os.path.join(td, f) for f in os.listdir(td) if f.endswith(".jpg"))
+                    print(f"  [tail] {len(imgs)} frame(s) sampled from {start_s}s", flush=True)
+                    for idx, p in enumerate(imgs):
+                        sec = start_s + idx * 240
+                        with open(p, "rb") as f:
+                            txt = " ".join((ocr_image_text(f.read()) or "").split())
+                        print(f"  [tocr] @{sec}s ({sec // 60}m) len={len(txt)} :: {txt[:1500]}", flush=True)
+                finally:
+                    shutil.rmtree(td, ignore_errors=True)
+            continue
+
         if entry.startswith("asr:"):
             parts = entry[4:].split(":")
             cid = parts[0].strip()
