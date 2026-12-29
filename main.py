@@ -541,6 +541,108 @@ def _probe_video_frames(client, cid: str, sid: str, date: str = "",
             shutil.rmtree(tmpdir, ignore_errors=True)
 
 
+def _run_exam_extract(client, db, reporter) -> None:
+    """Read-only exam-info extractor for DIAG_SOURCE_IDS entries prefixed
+    with ``e:`` (e.g. ``e:c:37832,e:c:40776`` or ``e:748406``).
+
+    Queries the live course lecture list (so brand-new lectures inside the
+    freshness gap are still visible), reads DB transcript/summary/pages or
+    falls back to the live official-transcript API (zero video download,
+    zero DB writes), and prints short merged context snippets matching
+    exam/review keywords plus the tail of the latest lecture transcript.
+    """
+    import re as _re
+    kw = _re.compile(
+        r"考试|期末|期中|考卷|试卷|出题|命题|题型|填空|选择|计算题|证明题|大题|简答|判断题"
+        r"|重点|范围|不考|会考|要考|必考|少考|多考|考到|考点|考什么|怎么考"
+        r"|开卷|闭卷|半开卷|A4|纸|抄|带资料|计算器|草稿"
+        r"|占分|平时分|平时成绩|分值|满分|总分|比例|权重|百分|成绩|及格|挂科|调分|给分|扣分|步骤分"
+        r"|考场|地点|教室|时长|两小时|120分钟|90分钟|准考|学生证|一卡通|考试时间"
+        r"|复习|答疑|办公时间|往年|样卷|真题|押题|题量|难度|难不难|容易"
+        r"|最后一节|最后一次|结课|下周"
+    )
+
+    def _fmt_ms(ms: int) -> str:
+        s = max(0, int(ms or 0) // 1000)
+        return f"{s // 60:02d}:{s % 60:02d}"
+
+    def _emit_hits(tag: str, text: str, pad: int = 90, max_hits: int = 45) -> int:
+        if not text:
+            return 0
+        spans = []
+        for m in kw.finditer(text):
+            a = max(0, m.start() - pad)
+            b = min(len(text), m.end() + pad)
+            if spans and a <= spans[-1][1] + 20:
+                spans[-1] = (spans[-1][0], max(spans[-1][1], b))
+            else:
+                spans.append((a, b))
+        for a, b in spans[:max_hits]:
+            snippet = text[a:b].replace("\n", " ")
+            print(f"  [{tag}] {snippet}", flush=True)
+        if len(spans) > max_hits:
+            print(f"  [{tag}] ... ({len(spans) - max_hits} more spans truncated)", flush=True)
+        return len(spans)
+
+    for raw in config.DIAG_SOURCE_IDS:
+        raw = str(raw).strip()
+        if not raw.startswith("e:"):
+            continue
+        entry = raw[2:].strip()
+        targets = []
+        if entry.startswith("c:"):
+            cid = entry[2:].strip()
+            detail = client.get_course_detail(cid)
+            print(f"\n=== EXAM COURSE {cid} {detail.get('title')} ({detail.get('teacher')}) ===", flush=True)
+            lecs = sorted(
+                detail.get("lectures") or [],
+                key=lambda x: (str(x.get("date") or ""), str(x.get("sub_id") or "")),
+            )
+            for l in lecs[-6:]:
+                row = db.get_lecture(str(l["sub_id"])) or {}
+                print(
+                    f"  [list] date={l.get('date')} id={l['sub_id']} title={l.get('sub_title')} "
+                    f"playback={l.get('has_playback')} db_proc={bool(row.get('processed_at'))} "
+                    f"tr={len((row.get('transcript') or '').strip())}c "
+                    f"sum={len((row.get('summary') or '').strip())}c",
+                    flush=True,
+                )
+            for l in lecs[-4:]:
+                targets.append((cid, str(l["sub_id"]), str(l.get("date") or ""), str(l.get("sub_title") or "")))
+        else:
+            row = db.get_lecture(entry) or {}
+            targets.append((str(row.get("course_id") or ""), entry, str(row.get("date") or ""), str(row.get("sub_title") or entry)))
+
+        for cid, sid, date, title in targets:
+            row = db.get_lecture(sid) or {}
+            print(f"\n--- EXAM LEC {sid} course={cid} date={date} title={title} ---", flush=True)
+            segs = None
+            try:
+                segs = client.get_transcript_segments(sid)
+            except Exception as e:
+                print(f"  [api ] transcript fetch err: {type(e).__name__}: {e}", flush=True)
+            if segs:
+                timed_parts = [f"[{_fmt_ms(sg.get('start_ms', 0))}] {(sg.get('text') or '').strip()}" for sg in segs if (sg.get("text") or "").strip()]
+                tr_text = " ".join(timed_parts)
+                src_label = f"api_tr({len(segs)}seg/{len(tr_text)}c)"
+            else:
+                tr_text = (row.get("transcript") or "").strip()
+                src_label = f"db_tr({len(tr_text)}c)"
+            summary = (row.get("summary") or "").strip()
+            pages = db.get_done_ppt_pages(sid) or []
+            pages_text = " \n".join(
+                f"[p{pg.get('page_num')}@{(pg.get('created_sec') or 0)}s] {(pg.get('text') or '').strip()}"
+                for pg in pages if (pg.get("text") or "").strip()
+            )
+            print(f"  [meta] source={src_label} summary={len(summary)}c pages={len(pages)}/{len(pages_text)}c", flush=True)
+            h_tr = _emit_hits("tr", tr_text, pad=100, max_hits=50)
+            h_sum = _emit_hits("sm", summary, pad=120, max_hits=30)
+            h_pg = _emit_hits("pg", pages_text, pad=80, max_hits=20)
+            print(f"  [hits] tr={h_tr} sum={h_sum} pg={h_pg}", flush=True)
+            if tr_text and (sid == targets[-1][1] or sid == targets[-2][1]):
+                print(f"  [tail] {tr_text[-1500:]}", flush=True)
+
+
 def _run_source_diag(client, db, reporter) -> None:
     """Read-only forensics sweep for DIAG_SOURCE_IDS entries. A plain
     sub_id probes that one lecture; a ``c:<course_id>`` entry sweeps the
@@ -1218,6 +1320,9 @@ def run():
         # Read-only forensics mode: object identity per video URL across
         # both stacks + official-transcript availability, then stop — no
         # lecture processing this run (DB untouched → commit skipped).
+        if any(str(e).strip().startswith("e:") for e in config.DIAG_SOURCE_IDS):
+            _run_exam_extract(client, db, reporter)
+            return
         _run_source_diag(client, db, reporter)
         return
 
