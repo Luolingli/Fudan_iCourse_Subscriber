@@ -1035,8 +1035,13 @@ def _run_resummary(client, db, reporter) -> None:
     try:
         runner = LectureRunner(client, db, scheduler, None, None, reporter)
         runner._last_media_duration = None
-        for sid in config.RESUMMARY_IDS:
-            sid = str(sid).strip()
+        for raw_sid in config.RESUMMARY_IDS:
+            raw_sid = str(raw_sid).strip()
+            # "b:" prefix forces video board extraction even when platform
+            # slides already exceed BOARD_TEXT_MIN_CHARS (e.g. tablet-writing
+            # lectures like 37832/755797 where 584 feed pages only yield 2c/p).
+            force_board = raw_sid.startswith("b:")
+            sid = raw_sid[2:].strip() if force_board else raw_sid
             row = db.get_lecture(sid)
             if not row:
                 print(f"  [re  ] {sid}: not in DB — skip", flush=True)
@@ -1045,7 +1050,7 @@ def _run_resummary(client, db, reporter) -> None:
             old_summary = (row.get("summary") or "").strip()
             title = str(row.get("sub_title") or sid)
             print(f"\n=== RESUM {sid} course={row.get('course_id')} "
-                  f"title={title} ===", flush=True)
+                  f"title={title} force_board={force_board} ===", flush=True)
             print(f"  [re  ] existing: transcript={len(transcript)} chars, "
                   f"summary={len(old_summary)} chars", flush=True)
             if not transcript:
@@ -1060,25 +1065,27 @@ def _run_resummary(client, db, reporter) -> None:
             print(f"  [re  ] pages: slides={len(slides)}p/{len(slide_text)}c, "
                   f"board={len(boards)}p/{len(board_text)}c", flush=True)
 
-            # Fetch the board only when this lecture looks like a board course
-            # and has none yet (open-cover makes a second attempt cheap).
-            if not board_text and config.BOARD_FALLBACK:
-                if len(slide_text) < config.BOARD_TEXT_MIN_CHARS:
-                    t0 = _time.time()
-                    try:
-                        runner._board_from_video(
-                            str(row.get("course_id") or ""), sid,
-                            str(row.get("date") or ""))
-                    except Exception as e:
-                        print(f"  [re  ] board extraction failed: "
-                              f"{type(e).__name__}: {str(e)[:110]}",
-                              flush=True)
-                    slides, boards = _split_page_kinds(
-                        db.get_done_ppt_pages(sid))
-                    board_text = _page_text(boards)
-                    print(f"  [re  ] board after extraction: "
-                          f"{len(boards)}p/{len(board_text)}c in "
-                          f"{_time.time() - t0:.0f}s", flush=True)
+            # Fetch the board when this lecture looks like a board course
+            # and has none yet (or explicitly forced via "b:" prefix).
+            if config.BOARD_FALLBACK and (
+                force_board
+                or (not board_text and len(slide_text) < config.BOARD_TEXT_MIN_CHARS)
+            ):
+                t0 = _time.time()
+                try:
+                    runner._board_from_video(
+                        str(row.get("course_id") or ""), sid,
+                        str(row.get("date") or ""))
+                except Exception as e:
+                    print(f"  [re  ] board extraction failed: "
+                          f"{type(e).__name__}: {str(e)[:110]}",
+                          flush=True)
+                slides, boards = _split_page_kinds(
+                    db.get_done_ppt_pages(sid))
+                board_text = _page_text(boards)
+                print(f"  [re  ] board after extraction: "
+                      f"{len(boards)}p/{len(board_text)}c in "
+                      f"{_time.time() - t0:.0f}s", flush=True)
             if not board_text:
                 print("  [re  ] no board text available — leaving the "
                       "existing summary untouched (nothing to add)", flush=True)
